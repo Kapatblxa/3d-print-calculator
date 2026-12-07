@@ -4,7 +4,6 @@ import { OrbitControls, useProgress, Html, Bounds } from '@react-three/drei';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
 import { MeshStandardMaterial, Vector3 } from 'three';
 import dayjs from 'dayjs';
-import { Widget } from '@uploadcare/react-widget';
 
 const TECHNOLOGIES = ['FDM', 'SLA'];
 const MATERIALS = {
@@ -22,6 +21,7 @@ const MATERIAL_DENSITY = {
 const PRINT_SPEED = { FDM: 15, SLA: 5 };
 const INFILL_OPTIONS = [10, 20, 30, 50, 70, 100];
 const LAYER_HEIGHT_OPTIONS = [0.1, 0.15, 0.2, 0.3];
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 // PREÇO DE VENDA por grama (com margem já incluída)
 const PRICE_PER_GRAM = {
@@ -82,6 +82,8 @@ export default function StlPriceCalculator() {
   // Ficheiro
   const [fileUrl, setFileUrl] = useState(null);
   const [fileUuid, setFileUuid] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
 
   // Parâmetros de impressão
   const [color, setColor] = useState('#d6d6d6'); // cinzento claro por defeito
@@ -159,6 +161,44 @@ export default function StlPriceCalculator() {
     );
   }, [fileUrl, material, technology, infill, layerHeight, quantity]);
 
+  const handleFile = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    setUploadError('');
+    if (!/\.stl$/i.test(file.name)) {
+      setUploadError('Apenas ficheiros .stl.');
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setUploadError('O ficheiro excede 10 MB.');
+      return;
+    }
+    setUploading(true);
+    try {
+      const res = await fetch('/.netlify/functions/getUploadUrl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, size: file.size }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Falha ao preparar o envio.');
+      const put = await fetch(data.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      if (!put.ok) throw new Error('Falha ao enviar o ficheiro.');
+      setFileUrl(data.fileUrl);
+      setFileUuid(data.key);
+    } catch (err) {
+      setFileUrl(null);
+      setFileUuid(null);
+      setUploadError(String(err.message || err));
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const handleOrder = async () => {
     if (!fileUuid) {
       alert('Por favor, carregue primeiro um ficheiro STL.');
@@ -217,18 +257,15 @@ export default function StlPriceCalculator() {
           <p className="text-sm mb-2" style={{ color: '#9c9c9c' }}>
             Para ficheiros até 10&nbsp;MB
           </p>
-          <Widget
-            publicKey="8368b626f62009725d30"
-            tabs="file url"
-            imagesOnly={false}
-            inputAcceptTypes=".stl"
-            clearable
-            multiple={false}
-            onChange={(fileInfo) => {
-              setFileUrl(fileInfo.cdnUrl);
-              setFileUuid(fileInfo.uuid);
-            }}
+          <input
+            type="file"
+            accept=".stl"
+            onChange={handleFile}
+            disabled={uploading}
+            className="text-sm"
           />
+          {uploading && <p className="text-sm mt-2">A enviar ficheiro…</p>}
+          {uploadError && <p className="text-sm mt-2 text-red-600">{uploadError}</p>}
         </div>
 
         {fileUrl && (
