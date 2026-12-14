@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { Canvas, useLoader } from '@react-three/fiber';
-import { OrbitControls, useProgress, Html, Bounds } from '@react-three/drei';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Canvas } from '@react-three/fiber';
+import { OrbitControls, Bounds } from '@react-three/drei';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
-import { MeshStandardMaterial, Vector3 } from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils';
+import { BufferGeometry, Float32BufferAttribute, MeshStandardMaterial, Vector3 } from 'three';
 import dayjs from 'dayjs';
 
 const TECHNOLOGIES = ['FDM', 'SLA'];
@@ -22,6 +23,50 @@ const PRINT_SPEED = { FDM: 15, SLA: 5 };
 const INFILL_OPTIONS = [10, 20, 30, 50, 70, 100];
 const LAYER_HEIGHT_OPTIONS = [0.1, 0.15, 0.2, 0.3];
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const FILE_REGEX = /\.(stl|step|stp)$/i;
+const IS_STEP = (name) => /\.(step|stp)$/i.test(name || '');
+
+// Protótipo: preço B2B x5, mínimo 10 €
+const PROTOTYPE_MULTIPLIER = 5;
+const PROTOTYPE_MIN_PRICE = 10;
+// STL não tem unidades: por defeito mm; opção polegadas (1 in = 25,4 mm)
+const UNIT_SCALE = { mm: 1, in: 25.4 };
+
+// Leitor STEP (OpenCascade WASM) carregado só quando é preciso
+const OCCT_BASE = 'https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist';
+let occtPromise = null;
+function loadOcct() {
+  if (!occtPromise) {
+    occtPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = `${OCCT_BASE}/occt-import-js.js`;
+      script.onload = () =>
+        window.occtimportjs({ locateFile: (f) => `${OCCT_BASE}/${f}` }).then(resolve, reject);
+      script.onerror = () => reject(new Error('Falha ao carregar o leitor STEP.'));
+      document.head.appendChild(script);
+    }).catch((err) => {
+      occtPromise = null;
+      throw err;
+    });
+  }
+  return occtPromise;
+}
+
+async function parseStep(buffer) {
+  const occt = await loadOcct();
+  const result = occt.ReadStepFile(new Uint8Array(buffer), null);
+  if (!result.success || !result.meshes.length) throw new Error('Não foi possível ler o ficheiro STEP.');
+  const parts = result.meshes.map((m) => {
+    const g = new BufferGeometry();
+    g.setAttribute('position', new Float32BufferAttribute(m.attributes.position.array, 3));
+    if (m.index) g.setIndex(Array.from(m.index.array));
+    g.computeVertexNormals();
+    return g;
+  });
+  const merged = parts.length === 1 ? parts[0] : mergeGeometries(parts);
+  if (!merged) throw new Error('Não foi possível ler o ficheiro STEP.');
+  return merged; // STEP é convertido para mm pelo OpenCascade
+}
 
 // PREÇO DE VENDA por grama (com margem já incluída)
 const PRICE_PER_GRAM = {
@@ -45,31 +90,20 @@ const COST_PER_GRAM = {
   'ABS-like': 0.9,
 };
 
-function Loader() {
-  const { progress } = useProgress();
-  return <Html center>{progress.toFixed(0)}% a carregar</Html>;
-}
-
-function Model({ url, color }) {
-  const geometry = useLoader(STLLoader, url);
-  const material = new MeshStandardMaterial({ color });
-  geometry.computeBoundingBox();
-  geometry.computeBoundingSphere();
-  const center = new Vector3();
-  geometry.boundingBox.getCenter(center);
-  geometry.translate(-center.x, -center.y, -center.z);
+function Model({ geometry, color }) {
+  const material = useMemo(() => new MeshStandardMaterial({ color }), [color]);
   return <mesh geometry={geometry} material={material} />;
 }
 
 // volume aproximado pelo bounding box (cm³) — depois aplicamos infill
-function calculateVolume(geometry) {
+function calculateVolume(geometry, scale = 1) {
   if (!geometry?.attributes?.position) return 0;
   geometry.computeBoundingBox();
   const box = geometry.boundingBox;
   const size = new Vector3();
   box.getSize(size);
-  // mm -> cm
-  return (size.x / 10) * (size.y / 10) * (size.z / 10);
+  // unidades do ficheiro -> mm -> cm
+  return ((size.x * scale) / 10) * ((size.y * scale) / 10) * ((size.z * scale) / 10);
 }
 
 export default function StlPriceCalculator() {
@@ -82,6 +116,11 @@ export default function StlPriceCalculator() {
   // Ficheiro
   const [fileUrl, setFileUrl] = useState(null);
   const [fileUuid, setFileUuid] = useState(null);
+  const [fileName, setFileName] = useState('');
+  const [geometry, setGeometry] = useState(null);
+  const [modelLoading, setModelLoading] = useState(false);
+  const [unit, setUnit] = useState('mm'); // só para STL
+  const [orderType, setOrderType] = useState('b2b'); // 'b2b' | 'prototype'
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
 
@@ -103,7 +142,9 @@ export default function StlPriceCalculator() {
   const [weight, setWeight] = useState(0);
   const [printTime, setPrintTime] = useState(0);
   const [dueDate, setDueDate] = useState(null);
-  const [unitPrice, setUnitPrice] = useState(0);
+  const [b2bUnitPrice, setB2bUnitPrice] = useState(0);
+  const [prototypeUnitPrice, setPrototypeUnitPrice] = useState(0);
+  const unitPrice = orderType === 'prototype' ? prototypeUnitPrice : b2bUnitPrice;
 
   const [sending, setSending] = useState(false);
 
@@ -112,61 +153,82 @@ export default function StlPriceCalculator() {
     setMaterial(MATERIALS[technology][0]);
   }, [technology]);
 
-  // cálculo quando muda ficheiro/parâmetros/quantidade
+  // carregar geometria quando muda o ficheiro (STL ou STEP)
   useEffect(() => {
-    if (!fileUrl) {
+    setGeometry(null);
+    if (!fileUrl) return undefined;
+    let cancelled = false;
+    setModelLoading(true);
+    setUploadError('');
+    (async () => {
+      try {
+        const res = await fetch(fileUrl);
+        if (!res.ok) throw new Error('Não foi possível abrir o ficheiro.');
+        const buffer = await res.arrayBuffer();
+        const geo = IS_STEP(fileName) ? await parseStep(buffer) : new STLLoader().parse(buffer);
+        geo.computeBoundingBox();
+        const center = new Vector3();
+        geo.boundingBox.getCenter(center);
+        geo.translate(-center.x, -center.y, -center.z);
+        geo.computeBoundingSphere();
+        if (!cancelled) setGeometry(geo);
+      } catch (err) {
+        if (!cancelled) setUploadError(String(err.message || err));
+      } finally {
+        if (!cancelled) setModelLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [fileUrl, fileName]);
+
+  // cálculo quando muda geometria/parâmetros/quantidade
+  useEffect(() => {
+    if (!geometry) {
       setVolume(0);
       setWeight(0);
       setPrintTime(0);
       setDueDate(null);
-      setUnitPrice(0);
+      setB2bUnitPrice(0);
+      setPrototypeUnitPrice(0);
       return;
     }
 
-    const loader = new STLLoader();
-    loader.load(
-      fileUrl,
-      (geometry) => {
-        const fullVol = calculateVolume(geometry); // cm³ (bounding box)
-        const infillVol = fullVol * (infill / 100);
-        const weightG = infillVol * MATERIAL_DENSITY[material]; // g
+    const scale = IS_STEP(fileName) ? 1 : UNIT_SCALE[unit];
+    const fullVol = calculateVolume(geometry, scale); // cm³ (bounding box)
+    const infillVol = fullVol * (infill / 100);
+    const weightG = infillVol * MATERIAL_DENSITY[material]; // g
 
-        setVolume(infillVol);
-        setWeight(weightG);
+    setVolume(infillVol);
+    setWeight(weightG);
 
-        // tempo (estimativa simples)
-        const hours = infillVol / PRINT_SPEED[technology];
-        setPrintTime(hours);
-        setDueDate(dayjs().add(Math.ceil(hours), 'hour').format('DD/MM/YYYY HH:mm'));
+    // tempo (estimativa simples)
+    const hours = infillVol / PRINT_SPEED[technology];
+    setPrintTime(hours);
+    setDueDate(dayjs().add(Math.ceil(hours), 'hour').format('DD/MM/YYYY HH:mm'));
 
-        // preço base por unidade (sem mínimos)
-        const baseUnit = (PRICE_PER_GRAM[material] || 1) * weightG;
+    // preço base por unidade (sem mínimos)
+    const baseUnit = (PRICE_PER_GRAM[material] || 1) * weightG;
 
-        // Regra de mínimos:
-        // 1–9 unidades => mínimo 10€ / unidade
-        // 10+ unidades => sem mínimo
-        const qty = Number(quantity) || 0;
-        const effectiveUnit = (qty >= 10) ? baseUnit : Math.max(baseUnit, 10);
+    // B2B — mínimos:
+    // 1–9 unidades => mínimo 10€ / unidade
+    // 10+ unidades => sem mínimo
+    const qty = Number(quantity) || 0;
+    const b2b = (qty >= 10) ? baseUnit : Math.max(baseUnit, 10);
+    setB2bUnitPrice(Number(b2b.toFixed(2)));
 
-        setUnitPrice(Number(effectiveUnit.toFixed(2)));
-      },
-      undefined,
-      () => {
-        setVolume(0);
-        setWeight(0);
-        setPrintTime(0);
-        setDueDate(null);
-        setUnitPrice(0);
-      }
-    );
-  }, [fileUrl, material, technology, infill, layerHeight, quantity]);
+    // Protótipo: preço base B2B x5, mínimo 10 €
+    const proto = Math.max(baseUnit * PROTOTYPE_MULTIPLIER, PROTOTYPE_MIN_PRICE);
+    setPrototypeUnitPrice(Number(proto.toFixed(2)));
+  }, [geometry, fileName, unit, material, technology, infill, layerHeight, quantity]);
 
   const handleFile = async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     setUploadError('');
-    if (!/\.stl$/i.test(file.name)) {
-      setUploadError('Apenas ficheiros .stl.');
+    if (!FILE_REGEX.test(file.name)) {
+      setUploadError('Apenas ficheiros .stl, .step ou .stp.');
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
@@ -188,11 +250,13 @@ export default function StlPriceCalculator() {
         body: file,
       });
       if (!put.ok) throw new Error('Falha ao enviar o ficheiro.');
+      setFileName(file.name);
       setFileUrl(data.fileUrl);
       setFileUuid(data.key);
     } catch (err) {
       setFileUrl(null);
       setFileUuid(null);
+      setFileName('');
       setUploadError(String(err.message || err));
     } finally {
       setUploading(false);
@@ -201,7 +265,7 @@ export default function StlPriceCalculator() {
 
   const handleOrder = async () => {
     if (!fileUuid) {
-      alert('Por favor, carregue primeiro um ficheiro STL.');
+      alert('Por favor, carregue primeiro um ficheiro STL ou STEP.');
       return;
     }
     setSending(true);
@@ -222,6 +286,8 @@ export default function StlPriceCalculator() {
       layer_height: `${layerHeight} mm`,
       color,
       quantity: qty,
+      order_type: orderType === 'prototype' ? 'Protótipo' : 'B2B',
+      units: IS_STEP(fileName) ? 'STEP (mm)' : unit,
       volume: `${volume.toFixed(2)} cm³`,
       weight: `${(weight * qty).toFixed(1)} g`,
       print_time: `${(printTime * qty).toFixed(1)} h`,
@@ -255,11 +321,11 @@ export default function StlPriceCalculator() {
 
         <div className="flex flex-col items-center">
           <p className="text-sm mb-2" style={{ color: '#9c9c9c' }}>
-            Para ficheiros até 10&nbsp;MB
+            Ficheiros STL ou STEP até 10&nbsp;MB
           </p>
           <input
             type="file"
-            accept=".stl"
+            accept=".stl,.step,.stp"
             onChange={handleFile}
             disabled={uploading}
             className="text-sm"
@@ -321,15 +387,20 @@ export default function StlPriceCalculator() {
             {/* Formulário de cálculo */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 h-full">
               <div className="flex flex-col justify-between h-full">
-                <div className="h-96 bg-gray-50 rounded overflow-hidden">
+                <div className="h-96 bg-gray-50 rounded overflow-hidden relative">
+                  {modelLoading && (
+                    <p className="absolute inset-0 flex items-center justify-center text-sm text-gray-500">
+                      A carregar modelo…
+                    </p>
+                  )}
                   <Canvas>
                     <ambientLight intensity={0.6} />
                     <directionalLight position={[0, 10, 10]} intensity={1} />
-                    <React.Suspense fallback={<Loader />}>
+                    {geometry && (
                       <Bounds fit clip margin={1.2}>
-                        <Model url={fileUrl} color={color} />
+                        <Model geometry={geometry} color={color} />
                       </Bounds>
-                    </React.Suspense>
+                    )}
                     <OrbitControls makeDefault enablePan enableZoom />
                   </Canvas>
                 </div>
@@ -398,6 +469,20 @@ export default function StlPriceCalculator() {
                   </select>
                 </div>
 
+                {!IS_STEP(fileName) && (
+                  <div>
+                    <label className="block font-medium">Unidades do ficheiro STL:</label>
+                    <select
+                      value={unit}
+                      onChange={e => setUnit(e.target.value)}
+                      className="w-full p-2 border rounded"
+                    >
+                      <option value="mm">Milímetros (mm)</option>
+                      <option value="in">Polegadas (in)</option>
+                    </select>
+                  </div>
+                )}
+
                 <div>
                   <label className="block font-medium">Cor:</label>
                   <input
@@ -414,7 +499,27 @@ export default function StlPriceCalculator() {
                   <p>Peso: {weight.toFixed(1)} g</p>
                   <p>Tempo de impressão: {printTime.toFixed(1)} h</p>
                   {dueDate && <p>Conclusão prevista: {dueDate}</p>}
-                  <p className="text-lg font-bold">Preço por unidade: € {unitPrice.toFixed(2)}</p>
+                  <p className="text-sm text-gray-600">Escolha o tipo de encomenda:</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setOrderType('b2b')}
+                      className={`text-left p-3 rounded border-2 ${orderType === 'b2b' ? 'border-blue-600 bg-blue-50' : 'border-gray-200'}`}
+                    >
+                      <span className="block font-semibold">Produção (B2B)</span>
+                      <span className="block text-lg font-bold">€ {b2bUnitPrice.toFixed(2)} / un.</span>
+                      <span className="block text-xs text-gray-600">Total: € {(b2bUnitPrice * (Number(quantity) || 1)).toFixed(2)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrderType('prototype')}
+                      className={`text-left p-3 rounded border-2 ${orderType === 'prototype' ? 'border-blue-600 bg-blue-50' : 'border-gray-200'}`}
+                    >
+                      <span className="block font-semibold">Protótipo</span>
+                      <span className="block text-lg font-bold">€ {prototypeUnitPrice.toFixed(2)} / un.</span>
+                      <span className="block text-xs text-gray-600">Total: € {(prototypeUnitPrice * (Number(quantity) || 1)).toFixed(2)}</span>
+                    </button>
+                  </div>
                   {/* Se quiser ver margem estimada internamente, pode descomentar:
                   <p className="text-xs text-gray-500">
                     Estimativa de custo (interno): € {((COST_PER_GRAM[material] ?? 0) * weight).toFixed(2)}

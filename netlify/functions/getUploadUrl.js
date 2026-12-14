@@ -37,12 +37,13 @@ exports.handler = async (event) => {
   const name = String(body.filename || '');
   const size = Number(body.size);
 
-  if (!/\.stl$/i.test(name)) return json(400, { message: 'Only .stl files are allowed.' });
+  const extMatch = name.match(/\.(stl|step|stp)$/i);
+  if (!extMatch) return json(400, { message: 'Only .stl, .step or .stp files are allowed.' });
   if (!Number.isFinite(size) || size <= 0) return json(400, { message: 'Invalid file size.' });
   if (size > MAX_SIZE) return json(400, { message: 'File is larger than 10 MB.' });
 
   const day = new Date().toISOString().slice(0, 10);
-  const key = `uploads/${day}/${randomUUID()}.stl`;
+  const key = `uploads/${day}/${randomUUID()}.${extMatch[1].toLowerCase()}`;
 
   const s3 = new S3Client({
     region: 'auto',

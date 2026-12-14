@@ -30,6 +30,8 @@ exports.handler = async (event, context) => {
       `Infill: ${orderData.infill}`,
       `Layer Height: ${orderData.layer_height}`,
       `Color: ${orderData.color}`,
+      `Order type: ${orderData.order_type}`,
+      `Units: ${orderData.units}`,
       `Quantity: ${orderData.quantity}`,
       `Volume: ${orderData.volume}`,
       `Weight: ${orderData.weight}`,
