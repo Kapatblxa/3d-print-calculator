@@ -2,7 +2,7 @@ const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { randomUUID } = require('crypto');
 
-const MAX_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_SIZE = 25 * 1024 * 1024; // 25 MB
 const URL_TTL_SECONDS = 300;
 
 const json = (statusCode, body) => ({
@@ -40,7 +40,7 @@ exports.handler = async (event) => {
   const extMatch = name.match(/\.(stl|step|stp)$/i);
   if (!extMatch) return json(400, { message: 'Only .stl, .step or .stp files are allowed.' });
   if (!Number.isFinite(size) || size <= 0) return json(400, { message: 'Invalid file size.' });
-  if (size > MAX_SIZE) return json(400, { message: 'File is larger than 10 MB.' });
+  if (size > MAX_SIZE) return json(400, { message: 'File is larger than 25 MB.' });
 
   const day = new Date().toISOString().slice(0, 10);
   const key = `uploads/${day}/${randomUUID()}.${extMatch[1].toLowerCase()}`;

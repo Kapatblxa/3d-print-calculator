@@ -22,7 +22,7 @@ const MATERIAL_DENSITY = {
 const PRINT_SPEED = { FDM: 15, SLA: 5 };
 const INFILL_OPTIONS = [10, 20, 30, 50, 70, 100];
 const LAYER_HEIGHT_OPTIONS = [0.1, 0.15, 0.2, 0.3];
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 const FILE_REGEX = /\.(stl|step|stp)$/i;
 const IS_STEP = (name) => /\.(step|stp)$/i.test(name || '');
 
@@ -33,7 +33,7 @@ const PROTOTYPE_MIN_PRICE = 10;
 const UNIT_SCALE = { mm: 1, in: 25.4 };
 
 // Leitor STEP (OpenCascade WASM) carregado só quando é preciso
-const OCCT_BASE = 'https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist';
+const OCCT_BASE = `${process.env.PUBLIC_URL || ''}/occt`; // ficheiros em public/occt
 let occtPromise = null;
 function loadOcct() {
   if (!occtPromise) {
@@ -95,14 +95,30 @@ function Model({ geometry, color }) {
   return <mesh geometry={geometry} material={material} />;
 }
 
-// volume aproximado pelo bounding box (cm³) — depois aplicamos infill
+// volume real da malha (soma de tetraedros com sinal), em cm³
+// scale: unidades do ficheiro -> mm. Se a malha estiver aberta/vazia, usa o bounding box.
 function calculateVolume(geometry, scale = 1) {
-  if (!geometry?.attributes?.position) return 0;
+  const pos = geometry?.attributes?.position;
+  if (!pos) return 0;
+  const index = geometry.index;
+  const triCount = (index ? index.count : pos.count) / 3;
+  const idx = (i) => (index ? index.getX(i) : i);
+  let vol = 0;
+  for (let t = 0; t < triCount; t++) {
+    const a = idx(t * 3);
+    const b = idx(t * 3 + 1);
+    const c = idx(t * 3 + 2);
+    const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
+    const bx = pos.getX(b), by = pos.getY(b), bz = pos.getZ(b);
+    const cx = pos.getX(c), cy = pos.getY(c), cz = pos.getZ(c);
+    vol += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+  }
+  vol = Math.abs(vol / 6);
+  if (Number.isFinite(vol) && vol > 0) return (vol * scale ** 3) / 1000; // mm³ -> cm³
+
   geometry.computeBoundingBox();
-  const box = geometry.boundingBox;
   const size = new Vector3();
-  box.getSize(size);
-  // unidades do ficheiro -> mm -> cm
+  geometry.boundingBox.getSize(size);
   return ((size.x * scale) / 10) * ((size.y * scale) / 10) * ((size.z * scale) / 10);
 }
 
@@ -196,7 +212,7 @@ export default function StlPriceCalculator() {
     }
 
     const scale = IS_STEP(fileName) ? 1 : UNIT_SCALE[unit];
-    const fullVol = calculateVolume(geometry, scale); // cm³ (bounding box)
+    const fullVol = calculateVolume(geometry, scale); // cm³ (volume real da malha)
     const infillVol = fullVol * (infill / 100);
     const weightG = infillVol * MATERIAL_DENSITY[material]; // g
 
@@ -232,7 +248,7 @@ export default function StlPriceCalculator() {
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
-      setUploadError('O ficheiro excede 10 MB.');
+      setUploadError('O ficheiro excede 25 MB.');
       return;
     }
     setUploading(true);
@@ -250,6 +266,7 @@ export default function StlPriceCalculator() {
         body: file,
       });
       if (!put.ok) throw new Error('Falha ao enviar o ficheiro.');
+      setUnit('mm');
       setFileName(file.name);
       setFileUrl(data.fileUrl);
       setFileUuid(data.key);
@@ -321,7 +338,7 @@ export default function StlPriceCalculator() {
 
         <div className="flex flex-col items-center">
           <p className="text-sm mb-2" style={{ color: '#9c9c9c' }}>
-            Ficheiros STL ou STEP até 10&nbsp;MB
+            Ficheiros STL ou STEP até 25&nbsp;MB
           </p>
           <input
             type="file"
